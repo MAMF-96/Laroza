@@ -110,6 +110,8 @@ class LarozaDomainResolver(
 
         private const val MAX_SIBLING_GUESSES = 6
 
+        private val LISTING_PROBE_PATHS = listOf("/newvideos.php")
+
         /** Bare-host matches like "laroza-logo.png" are file names, not domains. */
         private val FILE_EXTENSIONS = setOf(
             "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "css", "js", "json",
@@ -402,8 +404,7 @@ class LarozaDomainResolver(
                     return probeSingleMirror(htmlRedirect, "$source -> Redirect", depth + 1)
                 }
 
-                val hasContent = contentValidator?.invoke(body, finalHttpUrl) ?: true
-                if (response.isSuccessful && isVerifiedLarozaHtml(body) && hasContent) {
+                if (response.isSuccessful && isVerifiedLarozaHtml(body) && hasParseableContent(body, finalHttpUrl)) {
                     harvestMirrorCandidatesFromHtml(body, finalHttpUrl)
                     ProbeResult(true, finalHttpUrl, elapsed)
                 } else {
@@ -413,6 +414,31 @@ class LarozaDomainResolver(
         } catch (_: Exception) {
             ProbeResult(false, normalized, -1L)
         }
+    }
+
+    /**
+     * The root may be a landing page with no titles (laroza1.homes -> /gaza.18), so if the root
+     * has no parseable cards, check the "latest videos" listing before rejecting the mirror.
+     */
+    private fun hasParseableContent(rootHtml: String, baseUrl: String): Boolean {
+        val validator = contentValidator ?: return true
+        if (validator(rootHtml, baseUrl)) return true
+        for (path in LISTING_PROBE_PATHS) {
+            val ok = try {
+                val request = Request.Builder()
+                    .url("$baseUrl$path")
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                    .build()
+                probeClient.newCall(request).execute().use { response ->
+                    response.isSuccessful && validator(response.body?.string().orEmpty(), baseUrl)
+                }
+            } catch (e: Exception) {
+                false
+            }
+            if (ok) return true
+        }
+        return false
     }
 
     private suspend fun discoverUrlsFromWebFeeds(): List<String> = coroutineScope {

@@ -46,6 +46,9 @@ class LarozaScraper(
     companion object {
         private const val MIN_CARDS_FOR_VALID_MIRROR = 3
 
+        /** Listing pages that hold the newest titles (PHP Melody layout used by Laroza). */
+        private val LATEST_LISTING_PATHS = listOf("/newvideos.php", "/newvideos1.php")
+
         private const val MEDIA_LINK_SELECTOR =
             "a[href*=watch.php], a[href*=video.php], a[href*=play.php], a[href*=vid=], " +
                 "a[href*=/video/], a[href*=/watch/], a[href*=/episode/], a[href*=/movie/], a[href*=/movies/]"
@@ -62,13 +65,14 @@ class LarozaScraper(
 
         private val DEFAULT_CATEGORIES = listOf(
             CategoryTab("all", "All", "/"),
-            CategoryTab("ramadan", "مسلسلات رمضان", "/category.php?cat=ramadan"),
-            CategoryTab("arabic_series", "مسلسلات عربية", "/category.php?cat=arabic-series"),
-            CategoryTab("turkish_series", "مسلسلات تركية", "/category.php?cat=turkish-series"),
-            CategoryTab("arabic_movies", "أفلام عربي", "/category.php?cat=arabic-movies"),
-            CategoryTab("english_movies", "أفلام أجنبي", "/category.php?cat=english-movies"),
-            CategoryTab("english_series", "مسلسلات أجنبي", "/category.php?cat=english-series"),
-            CategoryTab("asian", "آسيوي وهندي", "/category.php?cat=indian-movies")
+            CategoryTab("latest", "أحدث الإضافات", "/newvideos1.php"),
+            CategoryTab("ramadan", "مسلسلات رمضان 2026", "/category.php?cat=ramadan-2026"),
+            CategoryTab("arabic_series", "مسلسلات عربية", "/category.php?cat=arabic-series46"),
+            CategoryTab("turkish_series", "مسلسلات تركية", "/category.php?cat=turkish-3isk-seriess47"),
+            CategoryTab("arabic_movies", "أفلام عربي", "/category.php?cat=arabic-movies33"),
+            CategoryTab("all_movies", "أفلام", "/category.php?cat=all_movies_13"),
+            CategoryTab("indian_movies", "أفلام هندية", "/category.php?cat=indian-movies9"),
+            CategoryTab("tv_programs", "برامج تلفزيونية", "/category.php?cat=tv-programs12")
         )
     }
 
@@ -77,45 +81,72 @@ class LarozaScraper(
             domainResolver.resolveActiveDomain().getOrElse { return@withContext Result.failure(it) }
         }
 
-        var docResult = fetchDocumentWithAutoHeal(activeDomain, verifyLaroza = true)
-        val firstDomain = docResult.getOrNull()?.first
-        if (firstDomain != null && extractMediaCards(docResult.getOrThrow().second, firstDomain).isEmpty()) {
+        var feed = buildHomeFeed(activeDomain)
+        val failedDomain = feed.exceptionOrNull()?.let { (it as? NoTitlesException)?.domain }
+        if (failedDomain != null) {
             // Site answered but has no titles (clone/placeholder/moved): find the real mirror and retry once.
             val relinked = domainResolver.resolveActiveDomain(
                 forceRediscovery = true,
-                staleDomain = firstDomain,
+                staleDomain = failedDomain,
                 staleIsBroken = true
             ).getOrElse { e ->
                 return@withContext Result.failure(
-                    IllegalStateException("No titles found on $firstDomain and no working mirror was found.", e)
+                    IllegalStateException("No titles found on $failedDomain and no working mirror was found.", e)
                 )
             }
-            docResult = fetchDocumentWithAutoHeal(relinked, verifyLaroza = true)
+            feed = buildHomeFeed(relinked)
         }
-        docResult.mapCatching { (resolvedDomain, doc) ->
-            val allItems = extractMediaCards(doc, resolvedDomain)
-            if (allItems.isEmpty()) {
-                throw IllegalStateException("No titles found on $resolvedDomain. The site layout may have changed.")
+        feed
+    }
+
+    private class NoTitlesException(val domain: String) :
+        IllegalStateException("No titles found on $domain. The site layout may have changed.")
+
+    /**
+     * Laroza's root redirects to a landing page (e.g. /gaza.18) that only has category buttons.
+     * Categories come from that page; titles come from the "latest videos" listing and the movies
+     * category. Cards on the root are used too if a mirror shows them there.
+     */
+    private suspend fun buildHomeFeed(domain: String): Result<HomeFeed> {
+        val root = fetchDocumentWithAutoHeal(domain, verifyLaroza = true).getOrElse { return Result.failure(it) }
+        val (resolvedDomain, rootDoc) = root
+        val categories = extractCategories(rootDoc, resolvedDomain)
+
+        val latest = LinkedHashMap<String, MediaItem>()
+        extractMediaCards(rootDoc, resolvedDomain).forEach { latest.putIfAbsent(it.pageUrl, it) }
+        if (latest.size < MIN_CARDS_FOR_VALID_MIRROR) {
+            for (path in LATEST_LISTING_PATHS) {
+                executeGet("$resolvedDomain$path").getOrNull()?.let { (finalUrl, html) ->
+                    extractMediaCards(Jsoup.parse(html, finalUrl), resolvedDomain)
+                        .forEach { latest.putIfAbsent(it.pageUrl, it) }
+                }
+                if (latest.size >= MIN_CARDS_FOR_VALID_MIRROR) break
             }
-            val liveCategories = extractCategories(doc, resolvedDomain)
+        }
+        if (latest.isEmpty()) return Result.failure(NoTitlesException(resolvedDomain))
 
-            val seriesItems = allItems.filter { it.isSeries }
-            val movieItems = allItems.filter { !it.isSeries }
+        // Movies: the latest listing is mostly episodes, so pull the movies category as well.
+        val moviesCategory = categories.firstOrNull { it.label.contains("أفلام") || it.label.contains("افلام") }
+        val categoryMovies = moviesCategory?.let { tab ->
+            executeGet(buildCategoryUrl(resolvedDomain, tab.pathOrUrl, 1)).getOrNull()?.let { (finalUrl, html) ->
+                extractMediaCards(Jsoup.parse(html, finalUrl), resolvedDomain)
+            }
+        }.orEmpty()
 
-            val featured = allItems.take(8)
-            val latestEpisodes = if (seriesItems.isNotEmpty()) seriesItems.take(18) else allItems.take(12)
-            val latestMovies = if (movieItems.isNotEmpty()) movieItems.take(18) else allItems.drop(4).take(12)
-            val trending = allItems.drop(2).take(14)
+        val allItems = latest.values.toList()
+        val seriesItems = allItems.filter { it.isSeries }
+        val movieItems = categoryMovies.ifEmpty { allItems.filter { !it.isSeries } }
 
+        return Result.success(
             HomeFeed(
                 activeDomain = resolvedDomain,
-                featured = featured,
-                latestEpisodes = latestEpisodes,
-                latestMovies = latestMovies,
-                trending = trending,
-                categories = liveCategories
+                featured = allItems.take(8),
+                latestEpisodes = if (seriesItems.isNotEmpty()) seriesItems.take(18) else allItems.take(12),
+                latestMovies = if (movieItems.isNotEmpty()) movieItems.take(18) else allItems.drop(4).take(12),
+                trending = allItems.drop(2).take(14),
+                categories = categories
             )
-        }
+        )
     }
 
     suspend fun fetchCategory(pathOrUrl: String, page: Int = 1): Result<List<MediaItem>> =
@@ -175,7 +206,7 @@ class LarozaScraper(
                 .distinct()
                 .take(8)
 
-            val servers = extractWatchServers(doc, targetUrl, resolvedDomain)
+            val servers = expandPlayPageServers(extractWatchServers(doc, targetUrl, resolvedDomain))
             val episodes = extractRelatedEpisodes(doc, resolvedDomain, targetUrl)
 
             MediaDetail(
@@ -439,7 +470,10 @@ class LarozaScraper(
     }
 
     private fun extractCategories(doc: Document, baseDomain: String): List<CategoryTab> {
-        val navLinks = doc.select("nav a[href*=category], .navbar a[href*=category], ul.dropdown-menu a[href*=category], .menu a[href]")
+        val navLinks = doc.select(
+            ".main-categories-list a[href], nav a[href*=category], .navbar a[href*=category], " +
+                "ul.dropdown-menu a[href*=category], .menu a[href]"
+        )
         val extracted = mutableListOf<CategoryTab>()
         extracted.add(CategoryTab("all", "الكل • All", "/"))
 
@@ -447,7 +481,10 @@ class LarozaScraper(
         for (link in navLinks) {
             val label = link.text().trim()
             val href = link.attr("href").trim()
-            if (label.length in 2..32 && (href.contains("category") || href.contains("cat="))) {
+            // Landing-page buttons include newvideos1.php (latest). Section pages like moslslat4.php
+            // list sub-categories rather than titles, so they are skipped.
+            val isListing = href.contains("category") || href.contains("cat=") || href.contains("newvideos")
+            if (label.length in 2..32 && isListing) {
                 val full = resolveUrl(baseDomain, href)
                 if (seenPaths.add(full)) {
                     extracted.add(
@@ -492,6 +529,28 @@ class LarozaScraper(
             ?.trim()
             .orEmpty()
         return desc.ifBlank { "Watch directly on Laroza without external redirects or browser popups." }
+    }
+
+    /**
+     * Laroza's detail page only links play.php; the real server list lives there as
+     * <li data-embed-url="..."><strong>سيرفر 1</strong></li>. Replace the play.php entry with them.
+     */
+    private fun expandPlayPageServers(servers: List<WatchServer>): List<WatchServer> {
+        val playEntry = servers.firstOrNull { it.url.contains("play.php") } ?: return servers
+        val (playFinalUrl, html) = executeGet(playEntry.url).getOrNull() ?: return servers
+        val playDoc = Jsoup.parse(html, playFinalUrl)
+        val embeds = playDoc.select("[data-embed-url]").mapIndexedNotNull { index, el ->
+            val url = el.absUrl("data-embed-url").ifBlank { el.attr("data-embed-url").trim() }
+            if (!url.startsWith("http")) return@mapIndexedNotNull null
+            WatchServer(
+                name = el.selectFirst("strong")?.text()?.trim().orEmpty().ifBlank { "سيرفر ${index + 1}" },
+                url = url,
+                referer = playFinalUrl,
+                isDirectStream = url.contains(".mp4") || url.contains(".m3u8")
+            )
+        }.distinctBy { it.url }
+        if (embeds.isEmpty()) return servers
+        return embeds + servers.filterNot { it.url == playEntry.url || embeds.any { e -> e.url == it.url } }
     }
 
     private fun extractWatchServers(
