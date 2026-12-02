@@ -1,0 +1,6 @@
+{
+  "name": "Laroza",
+  "description": "Dedicated Laroza movies and series streaming app with automatic domain discovery and linking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

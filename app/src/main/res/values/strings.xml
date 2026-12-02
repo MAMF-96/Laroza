@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Laroza</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_saved">Library</string>
+    <string name="nav_mirrors">Domain Sync</string>
+    <string name="action_auto_link">Auto-Link Now</string>
+    <string name="action_watch_now">Watch Now</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="label_active_domain">Active Domain</string>
+    <string name="label_discovering_domain">Finding active Laroza mirror…</string>
+</resources>
