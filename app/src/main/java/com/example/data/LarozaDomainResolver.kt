@@ -45,7 +45,11 @@ class LarozaDomainResolver(
         const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+        /** Current official address. Update here when it changes; the app also auto-discovers. */
+        const val PRIMARY_DOMAIN = "https://laroza1.homes"
+
         private val SEED_MIRRORS = listOf(
+            PRIMARY_DOMAIN,
             "https://larozatv.online",
             "https://laroza1.skin",
             "https://larozaa.org",
@@ -78,12 +82,37 @@ class LarozaDomainResolver(
             "https://larozaa.com"
         )
 
+        /** Search engines and broadcast channels scraped for the newest address when the domain moves. */
         private val SEARCH_DISCOVERY_URLS = listOf(
             "https://html.duckduckgo.com/html/?q=%D9%81%D9%8A%D8%AF%D9%8A%D9%88+%D9%84%D8%A7%D8%B1%D9%88%D8%B2%D8%A7+laroza",
             "https://html.duckduckgo.com/html/?q=laroza+video+watch.php",
+            "https://html.duckduckgo.com/html/?q=%D9%84%D8%A7%D8%B1%D9%88%D8%B2%D8%A7+%D8%A7%D9%84%D8%B1%D8%A7%D8%A8%D8%B7+%D8%A7%D9%84%D8%AC%D8%AF%D9%8A%D8%AF",
+            "https://lite.duckduckgo.com/lite/?q=laroza+%D9%85%D8%B3%D9%84%D8%B3%D9%84%D8%A7%D8%AA",
+            "https://www.bing.com/search?q=%D9%84%D8%A7%D8%B1%D9%88%D8%B2%D8%A7+laroza&setlang=ar",
+            "https://www.bing.com/search?q=laroza+video+watch.php",
             "https://t.me/s/larozavideo",
             "https://t.me/s/larozatv",
             "https://t.me/s/laroza"
+        )
+
+        /** Hosts that mention "laroza" but are never the site itself. */
+        private val NON_SITE_HOST_MARKERS = listOf(
+            "google", "duckduckgo", "bing.", "t.me", "telegram", "facebook", "twitter", "x.com",
+            "instagram", "youtube", "tiktok", "wikipedia", "reddit"
+        )
+
+        private const val MAX_SIBLING_GUESSES = 6
+
+        /** Bare-host matches like "laroza-logo.png" are file names, not domains. */
+        private val FILE_EXTENSIONS = setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "css", "js", "json",
+            "php", "html", "htm", "xml", "mp4", "m3u8", "txt"
+        )
+
+        /** Bare host names in plain text (e.g. Telegram posts: "new link laroza2.homes"). */
+        private val BARE_HOST_REGEX = Pattern.compile(
+            "(?<![a-zA-Z0-9.-])[a-zA-Z0-9-]*laroza[a-zA-Z0-9-]*(?:\\.[a-zA-Z0-9-]+)*\\.[a-zA-Z]{2,10}(?![a-zA-Z0-9-])",
+            Pattern.CASE_INSENSITIVE
         )
 
         private const val MAX_REDIRECT_DEPTH = 3
@@ -199,15 +228,83 @@ class LarozaDomainResolver(
             }
         }
 
-        // Stage 2: Concurrent probe of cached + harvested + known seed mirrors
-        val candidatesToProbe = LinkedHashSet<Pair<String, String>>()
-        if (cachedDomain.isNotBlank()) candidatesToProbe.add(cachedDomain to "Cached")
-        cachedMirrors.forEach { candidatesToProbe.add(it.baseUrl to it.source) }
-        harvestedCandidates.toList().forEach { candidatesToProbe.add(it to "In-Page Harvest") }
-        SEED_MIRRORS.forEach { candidatesToProbe.add(it to "Mirror Directory") }
+        // Stage 2 (first run only): try the current official address before anything else.
+        if (cachedDomain.isBlank()) {
+            log("First launch: checking official address $PRIMARY_DOMAIN")
+            val probe = probeSingleMirror(PRIMARY_DOMAIN, "Official")
+            if (probe.isReachable) {
+                val method = "Linked official address"
+                log("$method: ${probe.resolvedUrl} (${probe.latencyMs}ms)")
+                persistAndEmit(
+                    activeDomain = probe.resolvedUrl,
+                    health = MirrorHealth.LINKED,
+                    latencyMs = probe.latencyMs,
+                    method = method,
+                    mirrors = mergeMirrors(
+                        cachedMirrors,
+                        listOf(
+                            MirrorCandidate(
+                                baseUrl = probe.resolvedUrl,
+                                source = "Official",
+                                latencyMs = probe.latencyMs,
+                                isReachable = true,
+                                lastCheckedEpochMs = System.currentTimeMillis()
+                            )
+                        )
+                    ),
+                    logs = logs
+                )
+                return Result.success(probe.resolvedUrl)
+            }
+        }
 
-        log("Probing ${candidatesToProbe.size} known & harvested Laroza mirrors…")
-        val probedResults = probeAllConcurrently(candidatesToProbe.toList())
+        // Stage 3: The domain moved. Scrape the internet (search engines + Telegram) for the new
+        // address, alongside links harvested from the last working site and sibling-name guesses
+        // (laroza1.homes -> laroza2.homes ...). Fresh sources are preferred over the old list.
+        val lastKnown = cachedDomain.ifBlank { PRIMARY_DOMAIN }
+        log("Active address unreachable. Searching the web for the new Laroza address…")
+        val webDiscoveredHosts = discoverUrlsFromWebFeeds()
+        if (webDiscoveredHosts.isEmpty()) {
+            log("Web search returned no candidate addresses.")
+        } else {
+            log("Web search found ${webDiscoveredHosts.size} candidate(s): ${webDiscoveredHosts.take(8).joinToString()}")
+        }
+        val freshCandidates = LinkedHashSet<Pair<String, String>>()
+        webDiscoveredHosts.forEach { freshCandidates.add(it to "Live Web Discovery") }
+        harvestedCandidates.toList().forEach { freshCandidates.add(it to "In-Page Harvest") }
+        siblingDomainGuesses(lastKnown).forEach { freshCandidates.add(it to "Sibling Guess") }
+        freshCandidates.removeAll { (url, _) -> sameHost(url, lastKnown) }
+
+        val freshProbes = if (freshCandidates.isNotEmpty()) {
+            log("Probing ${freshCandidates.size} freshly discovered address(es)…")
+            probeAllConcurrently(freshCandidates.toList())
+        } else {
+            emptyList()
+        }
+        val liveFresh = freshProbes.filter { it.isReachable }.sortedBy { it.latencyMs }
+        if (liveFresh.isNotEmpty()) {
+            val best = liveFresh.first()
+            val method = "Auto-discovered new address (${best.source})"
+            log("Linked new Laroza address: ${best.baseUrl} (${best.latencyMs}ms)")
+            persistAndEmit(
+                activeDomain = best.baseUrl,
+                health = MirrorHealth.REDIRECTED,
+                latencyMs = best.latencyMs,
+                method = method,
+                mirrors = mergeMirrors(cachedMirrors, freshProbes),
+                logs = logs
+            )
+            return Result.success(best.baseUrl)
+        }
+
+        // Stage 4: Fall back to previously verified mirrors and the built-in mirror directory.
+        val candidatesToProbe = LinkedHashSet<Pair<String, String>>()
+        cachedMirrors.forEach { candidatesToProbe.add(it.baseUrl to it.source) }
+        SEED_MIRRORS.forEach { candidatesToProbe.add(it to "Mirror Directory") }
+        candidatesToProbe.removeAll { (url, _) -> freshCandidates.any { sameHost(it.first, url) } }
+
+        log("No new address found online. Probing ${candidatesToProbe.size} known mirrors…")
+        val probedResults = freshProbes + probeAllConcurrently(candidatesToProbe.toList())
         val reachable = probedResults.filter { it.isReachable }.sortedBy { it.latencyMs }
 
         if (reachable.isNotEmpty()) {
@@ -228,31 +325,6 @@ class LarozaDomainResolver(
                 logs = logs
             )
             return Result.success(best.baseUrl)
-        }
-
-        // Stage 3: Live Web & Telegram channel discovery for brand new shifting domains
-        log("Known mirrors offline. Scanning live search & broadcast feeds for new Laroza URL…")
-        val webDiscoveredHosts = discoverUrlsFromWebFeeds()
-        if (webDiscoveredHosts.isNotEmpty()) {
-            log("Discovered ${webDiscoveredHosts.size} fresh candidate(s): ${webDiscoveredHosts.joinToString()}")
-            val webProbes = probeAllConcurrently(webDiscoveredHosts.map { it to "Live Web Discovery" })
-            val liveWeb = webProbes.filter { it.isReachable }.sortedBy { it.latencyMs }
-            if (liveWeb.isNotEmpty()) {
-                val best = liveWeb.first()
-                val method = "Auto-discovered fresh domain via web index"
-                log("Linked fresh Laroza domain: ${best.baseUrl} (${best.latencyMs}ms)")
-                persistAndEmit(
-                    activeDomain = best.baseUrl,
-                    health = MirrorHealth.REDIRECTED,
-                    latencyMs = best.latencyMs,
-                    method = method,
-                    mirrors = mergeMirrors(cachedMirrors, probedResults + webProbes),
-                    logs = logs
-                )
-                return Result.success(best.baseUrl)
-            }
-        } else {
-            log("No new candidate domains returned from web discovery feeds.")
         }
 
         _syncState.update {
@@ -350,33 +422,75 @@ class LarozaDomainResolver(
         }
     }
 
-    private fun discoverUrlsFromWebFeeds(): List<String> {
-        val discovered = LinkedHashSet<String>()
-        for (feedUrl in SEARCH_DISCOVERY_URLS) {
-            try {
-                val request = Request.Builder()
-                    .url(feedUrl)
-                    .header("User-Agent", USER_AGENT)
-                    .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
-                    .build()
-                probeClient.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val html = response.body?.string().orEmpty()
-                        val matcher = URL_EXTRACT_REGEX.matcher(html)
-                        while (matcher.find()) {
-                            val candidate = normalizeBaseUrl(matcher.group())
-                            val host = runCatching { URI(candidate).host.orEmpty().lowercase() }.getOrDefault("")
-                            if (host.contains("laroza") && !host.contains("google") && !host.contains("duckduckgo")) {
-                                discovered.add(candidate)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Continue to next discovery feed
+    private suspend fun discoverUrlsFromWebFeeds(): List<String> = coroutineScope {
+        val perFeed = SEARCH_DISCOVERY_URLS.map { feedUrl ->
+            async { scrapeFeedForHosts(feedUrl) }
+        }.awaitAll()
+        // Rank by how many feeds mention a host: the current address is usually the most cited.
+        perFeed.flatten()
+            .groupingBy { it }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+            .take(25)
+    }
+
+    private fun scrapeFeedForHosts(feedUrl: String): List<String> {
+        return try {
+            val request = Request.Builder()
+                .url(feedUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                .build()
+            probeClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return emptyList()
+                extractCandidateHosts(response.body?.string().orEmpty())
             }
+        } catch (e: Exception) {
+            emptyList() // feed unreachable or malformed; other feeds may still answer
         }
-        return discovered.toList()
+    }
+
+    /** Pulls laroza-like hosts from search/Telegram HTML, including URL-encoded redirect links. */
+    private fun extractCandidateHosts(rawHtml: String): List<String> {
+        // Search engines wrap result links (e.g. duckduckgo.com/l/?uddg=https%3A%2F%2Flaroza1.homes).
+        val html = rawHtml
+            .replace("%3A", ":", ignoreCase = true)
+            .replace("%2F", "/", ignoreCase = true)
+            .replace("&#x2F;", "/")
+            .replace("&#47;", "/")
+            .replace("<b>", "").replace("</b>", "")
+            .replace("<strong>", "").replace("</strong>", "")
+        val found = LinkedHashSet<String>()
+        val urlMatcher = URL_EXTRACT_REGEX.matcher(html)
+        while (urlMatcher.find()) found.add(normalizeBaseUrl(urlMatcher.group()))
+        val bareMatcher = BARE_HOST_REGEX.matcher(html)
+        while (bareMatcher.find()) found.add(normalizeBaseUrl("https://" + bareMatcher.group()))
+        return found.filter { candidate ->
+            val host = runCatching { URI(candidate).host.orEmpty().lowercase() }.getOrDefault("")
+            val tld = host.substringAfterLast('.')
+            host.contains("laroza") &&
+                NON_SITE_HOST_MARKERS.none { host.contains(it) } &&
+                tld !in FILE_EXTENSIONS
+        }
+    }
+
+    /**
+     * Laroza usually moves by bumping a number or swapping the TLD (laroza1.homes -> laroza2.homes).
+     * Guess the next few names from the last known address.
+     */
+    private fun siblingDomainGuesses(lastKnown: String): List<String> {
+        val host = runCatching { URI(lastKnown).host.orEmpty().lowercase() }.getOrDefault("")
+        val dot = host.indexOf('.')
+        if (dot <= 0) return emptyList()
+        val label = host.substring(0, dot)
+        val tld = host.substring(dot + 1)
+        val match = Regex("^(.*?)(\\d+)$").find(label) ?: return listOf("https://${label}1.$tld")
+        val stem = match.groupValues[1]
+        val n = match.groupValues[2].toIntOrNull() ?: return emptyList()
+        return (1..MAX_SIBLING_GUESSES).map { "https://$stem${n + it}.$tld" } +
+            listOfNotNull(if (n > 1) "https://$stem${n - 1}.$tld" else null, "https://$stem.$tld")
     }
 
     private fun extractHtmlOrJsRedirect(html: String, baseUrl: String): String? {
