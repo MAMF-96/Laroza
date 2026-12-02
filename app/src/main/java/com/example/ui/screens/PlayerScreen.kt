@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.view.View
+import android.widget.FrameLayout
 import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
@@ -10,6 +16,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +33,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -40,6 +49,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,6 +61,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -112,13 +127,18 @@ fun PlayerScreen(
         if (servers.isEmpty()) onBack()
     }
 
+    // Fullscreen = landscape + hidden system bars + player fills the screen (header/chips hidden).
+    var isFullscreen by rememberSaveable { mutableStateOf(false) }
+    FullscreenEffect(enabled = isFullscreen)
+    BackHandler(enabled = isFullscreen) { isFullscreen = false }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
         // Top minimal cinema control strip (NOT a browser URL bar)
-        Row(
+        if (!isFullscreen) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(ObsidianBackground)
@@ -170,9 +190,24 @@ fun PlayerScreen(
                     )
                 }
             }
+
+            Surface(shape = CircleShape, color = ObsidianSurfaceElevated) {
+                IconButton(
+                    onClick = { isFullscreen = true },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("player_fullscreen_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = "Fullscreen",
+                        tint = Color.White
+                    )
+                }
+            }
         }
 
-        if (servers.size > 1) {
+        if (servers.size > 1 && !isFullscreen) {
             LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -225,6 +260,7 @@ fun PlayerScreen(
                                 streamUrl = stream.streamUrl,
                                 referer = stream.referer,
                                 onError = onPlaybackError,
+                                onFullscreenChange = { isFullscreen = it },
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -234,11 +270,56 @@ fun PlayerScreen(
                                 embedUrl = stream.embedUrl,
                                 referer = stream.referer,
                                 onError = onPlaybackError,
+                                isFullscreen = isFullscreen,
+                                onFullscreenChange = { isFullscreen = it },
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
                     }
                 }
+            }
+
+            if (isFullscreen) {
+                IconButton(
+                    onClick = { isFullscreen = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .testTag("player_exit_fullscreen_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FullscreenExit,
+                        contentDescription = "Exit fullscreen",
+                        tint = Color.White.copy(alpha = 0.8f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+/** Landscape + immersive while [enabled]; restores portrait-free orientation and bars afterwards. */
+@Composable
+private fun FullscreenEffect(enabled: Boolean) {
+    val activity = LocalContext.current.findActivity() ?: return
+    DisposableEffect(enabled, activity) {
+        val window = activity.window
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (enabled) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
     }
@@ -250,8 +331,10 @@ private fun NativeExoPlayerView(
     streamUrl: String,
     referer: String,
     onError: (String) -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentOnFullscreenChange by rememberUpdatedState(onFullscreenChange)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnError by rememberUpdatedState(onError)
@@ -299,6 +382,8 @@ private fun NativeExoPlayerView(
             PlayerView(ctx).apply {
                 player = exoPlayer
                 useController = true
+                // Show the controller's fullscreen button and route it to our landscape mode.
+                setFullscreenButtonClickListener { goFullscreen -> currentOnFullscreenChange(goFullscreen) }
                 setBackgroundColor(AndroidColor.BLACK)
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -321,8 +406,16 @@ private fun LockedEmbedPlayerView(
     embedUrl: String,
     referer: String,
     onError: (String) -> Unit,
+    isFullscreen: Boolean,
+    onFullscreenChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentOnFullscreenChange by rememberUpdatedState(onFullscreenChange)
+    val chromeClientRef = remember { arrayOfNulls<WebChromeClient>(1) }
+    // Leaving fullscreen from our side (Back / exit button) must also close the embed's video view.
+    LaunchedEffect(isFullscreen) {
+        if (!isFullscreen) chromeClientRef[0]?.onHideCustomView()
+    }
     val embedHost = remember(embedUrl) {
         runCatching { URI(embedUrl).host.orEmpty().lowercase() }.getOrDefault("")
     }
@@ -369,7 +462,44 @@ private fun LockedEmbedPlayerView(
                     userAgentString = LarozaDomainResolver.USER_AGENT
                 }
 
-                webChromeClient = WebChromeClient()
+                // HTML5 fullscreen (the embed player's own button): show its video view over the
+                // whole window and switch to landscape.
+                webChromeClient = object : WebChromeClient() {
+                    private var customView: View? = null
+                    private var customCallback: WebChromeClient.CustomViewCallback? = null
+
+                    override fun onShowCustomView(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+                        if (view == null) return
+                        if (customView != null) {
+                            callback?.onCustomViewHidden()
+                            return
+                        }
+                        val decor = ctx.findActivity()?.window?.decorView as? FrameLayout ?: run {
+                            callback?.onCustomViewHidden()
+                            return
+                        }
+                        view.setBackgroundColor(AndroidColor.BLACK)
+                        decor.addView(
+                            view,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                        customView = view
+                        customCallback = callback
+                        currentOnFullscreenChange(true)
+                    }
+
+                    override fun onHideCustomView() {
+                        val view = customView ?: return
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        customView = null
+                        customCallback?.onCustomViewHidden()
+                        customCallback = null
+                        currentOnFullscreenChange(false)
+                    }
+                }.also { chromeClientRef[0] = it }
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
@@ -429,6 +559,8 @@ private fun LockedEmbedPlayerView(
             }
         },
         onRelease = { webView ->
+            chromeClientRef[0]?.onHideCustomView()
+            chromeClientRef[0] = null
             webViewRef[0] = null
             webView.stopLoading()
             webView.destroy()
