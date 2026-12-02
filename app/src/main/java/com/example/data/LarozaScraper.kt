@@ -9,6 +9,7 @@ import com.example.model.PlayableStream
 import com.example.model.WatchServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
@@ -174,6 +175,9 @@ class LarozaScraper(
                 )
             }
 
+            if (server.url.toHttpUrlOrNull() == null) {
+                return@withContext Result.failure(IllegalArgumentException("Invalid server URL: ${server.url}"))
+            }
             if (!isSafeRemoteUrl(server.url)) {
                 return@withContext Result.failure(IllegalArgumentException("Blocked unsafe server URL: ${server.url}"))
             }
@@ -244,8 +248,8 @@ class LarozaScraper(
                         serverName = server.name
                     )
                 )
-            } catch (e: IllegalArgumentException) {
-                Result.failure(IllegalArgumentException("Invalid server URL: ${server.url}", e))
+            } catch (e: Exception) {
+                Result.failure(e)
             }
         }
 
@@ -307,7 +311,14 @@ class LarozaScraper(
 
             httpClient.newCall(request).execute().use { response ->
                 if (response.code == 404 || response.code == 410) {
-                    return Result.failure(PageNotFoundException("HTTP ${response.code} from $url"))
+                    // Only a real Laroza error page means "this title is gone". A dead/parked
+                    // domain that 404s everything must still trigger rediscovery.
+                    val errorBody = response.body?.string().orEmpty()
+                    return if (domainResolver.isVerifiedLarozaHtml(errorBody)) {
+                        Result.failure(PageNotFoundException("HTTP ${response.code} from $url"))
+                    } else {
+                        Result.failure(IllegalStateException("HTTP ${response.code} from $url"))
+                    }
                 }
                 if (!response.isSuccessful) {
                     return Result.failure(IllegalStateException("HTTP ${response.code} from $url"))
