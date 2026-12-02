@@ -5,7 +5,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
@@ -260,6 +262,7 @@ fun PlayerScreen(
                                 streamUrl = stream.streamUrl,
                                 referer = stream.referer,
                                 onError = onPlaybackError,
+                                isFullscreen = isFullscreen,
                                 onFullscreenChange = { isFullscreen = it },
                                 modifier = Modifier.fillMaxSize()
                             )
@@ -311,7 +314,18 @@ private fun FullscreenEffect(enabled: Boolean) {
     DisposableEffect(enabled, activity) {
         val window = activity.window
         val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val previousCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else {
+            0
+        }
         if (enabled) {
+            // Draw under the camera notch too, so the video covers the entire screen.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -320,6 +334,9 @@ private fun FullscreenEffect(enabled: Boolean) {
             if (enabled) {
                 activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 controller.show(WindowInsetsCompat.Type.systemBars())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = previousCutoutMode }
+                }
             }
         }
     }
@@ -331,10 +348,12 @@ private fun NativeExoPlayerView(
     streamUrl: String,
     referer: String,
     onError: (String) -> Unit,
+    isFullscreen: Boolean,
     onFullscreenChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val currentOnFullscreenChange by rememberUpdatedState(onFullscreenChange)
+    val currentIsFullscreen by rememberUpdatedState(isFullscreen)
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnError by rememberUpdatedState(onError)
@@ -383,7 +402,8 @@ private fun NativeExoPlayerView(
                 player = exoPlayer
                 useController = true
                 // Show the controller's fullscreen button and route it to our landscape mode.
-                setFullscreenButtonClickListener { goFullscreen -> currentOnFullscreenChange(goFullscreen) }
+                // Toggle from our state: PlayerView's own flag drifts when fullscreen is exited via Back.
+                setFullscreenButtonClickListener { _ -> currentOnFullscreenChange(!currentIsFullscreen) }
                 setBackgroundColor(AndroidColor.BLACK)
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
