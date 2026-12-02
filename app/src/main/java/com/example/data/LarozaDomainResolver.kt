@@ -38,6 +38,13 @@ class LarozaDomainResolver(
     // Written from concurrent probes and scraper calls; must be thread-safe.
     private val harvestedCandidates: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
+    /**
+     * Extra check that a mirror serves real, parseable titles (set by the scraper). A page that
+     * only mentions "laroza" (clones, parked or placeholder sites) must not be linked.
+     */
+    @Volatile
+    var contentValidator: ((html: String, baseUrl: String) -> Boolean)? = null
+
     private val _syncState = MutableStateFlow(DomainSyncState())
     val syncState: StateFlow<DomainSyncState> = _syncState.asStateFlow()
 
@@ -153,12 +160,13 @@ class LarozaDomainResolver(
      */
     suspend fun resolveActiveDomain(
         forceRediscovery: Boolean = false,
-        staleDomain: String? = null
+        staleDomain: String? = null,
+        staleIsBroken: Boolean = false
     ): Result<String> =
         withContext(Dispatchers.IO) {
             resolveMutex.withLock {
                 try {
-                    resolveLocked(forceRediscovery, staleDomain)
+                    resolveLocked(forceRediscovery, staleDomain, staleIsBroken)
                 } catch (e: IOException) {
                     _syncState.update {
                         it.copy(health = MirrorHealth.OFFLINE, discoveryMethod = "Storage error: ${e.message}")
@@ -168,8 +176,13 @@ class LarozaDomainResolver(
             }
         }
 
-    private suspend fun resolveLocked(forceRediscovery: Boolean, staleDomain: String?): Result<String> {
+    private suspend fun resolveLocked(
+        forceRediscovery: Boolean,
+        staleDomain: String?,
+        staleIsBroken: Boolean
+    ): Result<String> {
         val current = _syncState.value
+        fun brokenHost(url: String) = staleIsBroken && staleDomain != null && sameHost(url, staleDomain)
         // Auto-heal callers pass staleDomain; skip a full rescan if someone already relinked or a sync just ran.
         // Explicit user-triggered rediscovery (staleDomain == null) always rescans.
         if (forceRediscovery && staleDomain != null && current.activeDomain.isNotBlank() &&
@@ -177,7 +190,8 @@ class LarozaDomainResolver(
         ) {
             val alreadyRelinked = !sameHost(staleDomain, current.activeDomain)
             val recentlySynced = System.currentTimeMillis() - current.lastSyncedEpochMs < REDISCOVERY_COOLDOWN_MS
-            if (alreadyRelinked || recentlySynced) return Result.success(current.activeDomain)
+            // A domain that answered but served no titles is broken even if it was just synced.
+            if (alreadyRelinked || (recentlySynced && !staleIsBroken)) return Result.success(current.activeDomain)
         }
         val logs = mutableListOf<String>()
         fun log(msg: String) {
@@ -190,62 +204,35 @@ class LarozaDomainResolver(
         val cachedDomain = preferences.getActiveDomain()
         val cachedMirrors = preferences.getVerifiedMirrors()
 
-        if (!forceRediscovery && cachedDomain.isNotBlank()) {
-            log("Checking active mirror: $cachedDomain")
-            val probe = probeSingleMirror(cachedDomain, "Cached")
-            if (probe.isReachable) {
-                val finalUrl = probe.resolvedUrl
-                val redirected = !sameHost(cachedDomain, finalUrl)
-                val method = if (redirected) {
-                    "Auto-followed domain redirect -> $finalUrl"
-                } else {
-                    "Verified cached mirror"
+        // Stage 1 (normal launch): the official address wins if it serves real content,
+        // otherwise keep the cached mirror if it still works.
+        if (!forceRediscovery) {
+            val stage1 = listOfNotNull(
+                PRIMARY_DOMAIN to "Official",
+                cachedDomain.takeIf { it.isNotBlank() && !sameHost(it, PRIMARY_DOMAIN) }?.let { it to "Cached" }
+            )
+            for ((url, source) in stage1) {
+                log("Checking ${source.lowercase()} address: $url")
+                val probe = probeSingleMirror(url, source)
+                if (!probe.isReachable) {
+                    log("$url is unreachable or has no titles.")
+                    continue
                 }
+                val finalUrl = probe.resolvedUrl
+                val redirected = !sameHost(url, finalUrl)
+                val method = if (redirected) "Auto-followed domain redirect -> $finalUrl" else "Verified $source address"
                 log(method)
-                val merged = mergeMirrors(
-                    cachedMirrors,
-                    listOf(
-                        MirrorCandidate(
-                            baseUrl = finalUrl,
-                            source = if (redirected) "Redirect" else "Cached",
-                            latencyMs = probe.latencyMs,
-                            isReachable = true,
-                            lastCheckedEpochMs = System.currentTimeMillis()
-                        )
-                    )
-                )
                 persistAndEmit(
                     activeDomain = finalUrl,
                     health = if (redirected) MirrorHealth.REDIRECTED else MirrorHealth.LINKED,
-                    latencyMs = probe.latencyMs,
-                    method = method,
-                    mirrors = merged,
-                    logs = logs
-                )
-                return Result.success(finalUrl)
-            } else {
-                log("Cached mirror unreachable; initiating auto-link scan…")
-            }
-        }
-
-        // Stage 2 (first run only): try the current official address before anything else.
-        if (cachedDomain.isBlank()) {
-            log("First launch: checking official address $PRIMARY_DOMAIN")
-            val probe = probeSingleMirror(PRIMARY_DOMAIN, "Official")
-            if (probe.isReachable) {
-                val method = "Linked official address"
-                log("$method: ${probe.resolvedUrl} (${probe.latencyMs}ms)")
-                persistAndEmit(
-                    activeDomain = probe.resolvedUrl,
-                    health = MirrorHealth.LINKED,
                     latencyMs = probe.latencyMs,
                     method = method,
                     mirrors = mergeMirrors(
                         cachedMirrors,
                         listOf(
                             MirrorCandidate(
-                                baseUrl = probe.resolvedUrl,
-                                source = "Official",
+                                baseUrl = finalUrl,
+                                source = if (redirected) "Redirect" else source,
                                 latencyMs = probe.latencyMs,
                                 isReachable = true,
                                 lastCheckedEpochMs = System.currentTimeMillis()
@@ -254,11 +241,12 @@ class LarozaDomainResolver(
                     ),
                     logs = logs
                 )
-                return Result.success(probe.resolvedUrl)
+                return Result.success(finalUrl)
             }
+            log("Saved addresses failed; starting auto-link scan…")
         }
 
-        // Stage 3: The domain moved. Scrape the internet (search engines + Telegram) for the new
+        // Stage 2: The domain moved. Scrape the internet (search engines + Telegram) for the new
         // address, alongside links harvested from the last working site and sibling-name guesses
         // (laroza1.homes -> laroza2.homes ...). Fresh sources are preferred over the old list.
         val lastKnown = cachedDomain.ifBlank { PRIMARY_DOMAIN }
@@ -270,10 +258,12 @@ class LarozaDomainResolver(
             log("Web search found ${webDiscoveredHosts.size} candidate(s): ${webDiscoveredHosts.take(8).joinToString()}")
         }
         val freshCandidates = LinkedHashSet<Pair<String, String>>()
+        if (forceRediscovery) freshCandidates.add(PRIMARY_DOMAIN to "Official")
         webDiscoveredHosts.forEach { freshCandidates.add(it to "Live Web Discovery") }
         harvestedCandidates.toList().forEach { freshCandidates.add(it to "In-Page Harvest") }
-        siblingDomainGuesses(lastKnown).forEach { freshCandidates.add(it to "Sibling Guess") }
-        freshCandidates.removeAll { (url, _) -> sameHost(url, lastKnown) }
+        (siblingDomainGuesses(lastKnown) + siblingDomainGuesses(PRIMARY_DOMAIN))
+            .forEach { freshCandidates.add(it to "Sibling Guess") }
+        freshCandidates.removeAll { (url, _) -> sameHost(url, lastKnown) || brokenHost(url) }
 
         val freshProbes = if (freshCandidates.isNotEmpty()) {
             log("Probing ${freshCandidates.size} freshly discovered address(es)…")
@@ -297,11 +287,13 @@ class LarozaDomainResolver(
             return Result.success(best.baseUrl)
         }
 
-        // Stage 4: Fall back to previously verified mirrors and the built-in mirror directory.
+        // Stage 3: Fall back to previously verified mirrors and the built-in mirror directory.
         val candidatesToProbe = LinkedHashSet<Pair<String, String>>()
         cachedMirrors.forEach { candidatesToProbe.add(it.baseUrl to it.source) }
         SEED_MIRRORS.forEach { candidatesToProbe.add(it to "Mirror Directory") }
-        candidatesToProbe.removeAll { (url, _) -> freshCandidates.any { sameHost(it.first, url) } }
+        candidatesToProbe.removeAll { (url, _) ->
+            brokenHost(url) || freshCandidates.any { sameHost(it.first, url) }
+        }
 
         log("No new address found online. Probing ${candidatesToProbe.size} known mirrors…")
         val probedResults = freshProbes + probeAllConcurrently(candidatesToProbe.toList())
@@ -410,7 +402,8 @@ class LarozaDomainResolver(
                     return probeSingleMirror(htmlRedirect, "$source -> Redirect", depth + 1)
                 }
 
-                if (response.isSuccessful && isVerifiedLarozaHtml(body)) {
+                val hasContent = contentValidator?.invoke(body, finalHttpUrl) ?: true
+                if (response.isSuccessful && isVerifiedLarozaHtml(body) && hasContent) {
                     harvestMirrorCandidatesFromHtml(body, finalHttpUrl)
                     ProbeResult(true, finalHttpUrl, elapsed)
                 } else {

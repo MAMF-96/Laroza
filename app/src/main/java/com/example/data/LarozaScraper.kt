@@ -32,10 +32,24 @@ class LarozaScraper(
         .followSslRedirects(true)
         .build()
 
+    init {
+        // Mirrors only count as live when they serve titles this scraper can actually parse.
+        domainResolver.contentValidator = { html, baseUrl ->
+            runCatching { extractMediaCards(Jsoup.parse(html, baseUrl), baseUrl).size >= MIN_CARDS_FOR_VALID_MIRROR }
+                .getOrDefault(false)
+        }
+    }
+
     /** HTTP 404/410 on a specific path: the page is gone, not the domain. Never triggers rediscovery. */
     class PageNotFoundException(message: String) : IOException(message)
 
     companion object {
+        private const val MIN_CARDS_FOR_VALID_MIRROR = 3
+
+        private const val MEDIA_LINK_SELECTOR =
+            "a[href*=watch.php], a[href*=video.php], a[href*=play.php], a[href*=vid=], " +
+                "a[href*=/video/], a[href*=/watch/], a[href*=/episode/], a[href*=/movie/], a[href*=/movies/]"
+
         private val VIDEO_STREAM_REGEX = Pattern.compile(
             """["'](https?://[^"'\s<>]+\.(?:m3u8|mp4)(?:\?[^"'\s<>]*)?)["']""",
             Pattern.CASE_INSENSITIVE
@@ -63,7 +77,21 @@ class LarozaScraper(
             domainResolver.resolveActiveDomain().getOrElse { return@withContext Result.failure(it) }
         }
 
-        val docResult = fetchDocumentWithAutoHeal(activeDomain, verifyLaroza = true)
+        var docResult = fetchDocumentWithAutoHeal(activeDomain, verifyLaroza = true)
+        val firstDomain = docResult.getOrNull()?.first
+        if (firstDomain != null && extractMediaCards(docResult.getOrThrow().second, firstDomain).isEmpty()) {
+            // Site answered but has no titles (clone/placeholder/moved): find the real mirror and retry once.
+            val relinked = domainResolver.resolveActiveDomain(
+                forceRediscovery = true,
+                staleDomain = firstDomain,
+                staleIsBroken = true
+            ).getOrElse { e ->
+                return@withContext Result.failure(
+                    IllegalStateException("No titles found on $firstDomain and no working mirror was found.", e)
+                )
+            }
+            docResult = fetchDocumentWithAutoHeal(relinked, verifyLaroza = true)
+        }
         docResult.mapCatching { (resolvedDomain, doc) ->
             val allItems = extractMediaCards(doc, resolvedDomain)
             if (allItems.isEmpty()) {
@@ -344,69 +372,70 @@ class LarozaScraper(
             ".thumbnail"
         )
 
-        val elements = LinkedHashSet<Element>()
+        val cardElements = LinkedHashSet<Element>()
         for (selector in selectors) {
-            elements.addAll(doc.select(selector))
+            cardElements.addAll(doc.select(selector))
         }
 
-        // Fallback: anchor tags linking directly to watch.php / video.php
-        if (elements.isEmpty()) {
-            doc.select("a[href*=watch.php], a[href*=video.php], a[href*=/video/], a[href*=/watch/]")
-                .forEach { anchor ->
-                    if (anchor.select("img").isNotEmpty()) {
-                        elements.add(anchor)
-                    }
+        val items = LinkedHashMap<String, MediaItem>()
+        cardElements.forEach { el -> parseCard(el, baseDomain)?.let { items.putIfAbsent(it.pageUrl, it) } }
+
+        // Generic pass: known card classes matched nothing usable (different theme). Walk every
+        // media link and use its nearest ancestor that holds an image as the card.
+        if (items.size < MIN_CARDS_FOR_VALID_MIRROR) {
+            doc.select(MEDIA_LINK_SELECTOR).forEach { anchor ->
+                val card = if (anchor.selectFirst("img") != null) {
+                    anchor
+                } else {
+                    anchor.parents().take(3).firstOrNull { it.selectFirst("img") != null } ?: anchor
                 }
+                parseCard(card, baseDomain, anchor)?.let { items.putIfAbsent(it.pageUrl, it) }
+            }
         }
 
-        val items = mutableListOf<MediaItem>()
-        val seenUrls = HashSet<String>()
+        return items.values.toList()
+    }
 
-        for (el in elements) {
-            val anchor = if (el.tagName() == "a") el else {
-                el.selectFirst("a[href*=watch.php], a[href*=video.php], a[href*=/video/], a[href*=/watch/], a[href]")
-            } ?: continue
+    private fun parseCard(el: Element, baseDomain: String, preferredAnchor: Element? = null): MediaItem? {
+        val anchor = preferredAnchor
+            ?: (if (el.tagName() == "a") el else el.selectFirst(MEDIA_LINK_SELECTOR) ?: el.selectFirst("a[href]"))
+            ?: return null
 
-            val rawHref = anchor.attr("href").trim()
-            if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript")) continue
+        val rawHref = anchor.attr("href").trim()
+        if (rawHref.isBlank() || rawHref.startsWith("#") || rawHref.startsWith("javascript")) return null
 
-            val absUrl = resolveUrl(baseDomain, rawHref)
-            if (!isMediaDetailLink(absUrl)) continue
-            if (!seenUrls.add(absUrl)) continue
+        val absUrl = resolveUrl(baseDomain, rawHref)
+        if (!isMediaDetailLink(absUrl, baseDomain)) return null
 
-            val img = el.selectFirst("img")
-            val poster = extractImageUrl(img, el, baseDomain)
+        val img = el.selectFirst("img")
+        val poster = extractImageUrl(img, el, baseDomain)
 
-            val title = el.selectFirst("h3, h2, .ellipsis, .title, .pm-title-link, a[title]")
-                ?.let { it.attr("title").ifBlank { it.text() } }
-                ?.trim()
-                ?.ifBlank { anchor.attr("title").ifBlank { img?.attr("alt").orEmpty() } }
-                ?.trim()
-                .orEmpty()
+        // Try each title source in order; previously a missing heading dropped the whole card.
+        val heading = el.selectFirst("h3, h2, h4, .ellipsis, .title, .pm-title-link, a[title]")
+        val title = listOf(
+            heading?.attr("title").orEmpty(),
+            heading?.text().orEmpty(),
+            anchor.attr("title"),
+            img?.attr("alt").orEmpty(),
+            anchor.text()
+        ).map { it.trim() }.firstOrNull { it.length >= 2 } ?: return null
 
-            if (title.length < 2) continue
+        val badge = el.selectFirst(".pm-label-duration, .duration, .quality, .episode, .badge")
+            ?.text()?.trim().orEmpty()
 
-            val badge = el.selectFirst(".pm-label-duration, .duration, .quality, .episode, .badge")
-                ?.text()?.trim().orEmpty()
+        val isSeries = title.contains("حلقة") ||
+            title.contains("مسلسل") ||
+            badge.contains("حلقة") ||
+            EPISODE_NUMBER_REGEX.matcher(title).find()
 
-            val isSeries = title.contains("حلقة") ||
-                title.contains("مسلسل") ||
-                badge.contains("حلقة") ||
-                EPISODE_NUMBER_REGEX.matcher(title).find()
-
-            items.add(
-                MediaItem(
-                    id = absUrl,
-                    title = title,
-                    posterUrl = poster,
-                    pageUrl = absUrl,
-                    badge = badge,
-                    isSeries = isSeries
-                )
-            )
-        }
-
-        return items
+        return MediaItem(
+            id = absUrl,
+            title = title,
+            posterUrl = poster,
+            pageUrl = absUrl,
+            badge = badge,
+            isSeries = isSeries
+        )
     }
 
     private fun extractCategories(doc: Document, baseDomain: String): List<CategoryTab> {
@@ -608,14 +637,20 @@ class LarozaScraper(
         return ""
     }
 
-    private fun isMediaDetailLink(url: String): Boolean {
+    private fun isMediaDetailLink(url: String, baseDomain: String? = null): Boolean {
         val lower = url.lowercase()
-        if (!domainResolver.isAllowedLarozaHost(url)) return false
+        val sameSite = baseDomain != null && runCatching {
+            URI(url).host.equals(URI(baseDomain).host, ignoreCase = true)
+        }.getOrDefault(false)
+        if (!sameSite && !domainResolver.isAllowedLarozaHost(url)) return false
         return lower.contains("watch.php") ||
             lower.contains("video.php") ||
             lower.contains("play.php") ||
             lower.contains("/video/") ||
             lower.contains("/watch/") ||
+            lower.contains("/episode/") ||
+            lower.contains("/movie/") ||
+            lower.contains("/movies/") ||
             lower.contains("vid=")
     }
 
