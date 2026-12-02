@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.view.ViewGroup
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -36,10 +37,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,7 +49,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem as ExoMediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -93,13 +99,17 @@ fun PlayerScreen(
     title: String,
     playerState: UiState<PlayableStream>,
     servers: List<WatchServer>,
+    activeServer: WatchServer?,
     onSelectServer: (WatchServer) -> Unit,
+    onRetry: () -> Unit,
+    onPlaybackError: (String) -> Unit,
     onBack: () -> Unit,
     onAutoDiscover: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedServerUrl by remember(servers) {
-        mutableStateOf(servers.firstOrNull()?.url.orEmpty())
+    // Player state lives only in the ViewModel; after process death there is nothing to play.
+    LaunchedEffect(servers.isEmpty()) {
+        if (servers.isEmpty()) onBack()
     }
 
     Column(
@@ -171,13 +181,10 @@ fun PlayerScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 itemsIndexed(servers) { index, server ->
-                    val isSelected = server.url == selectedServerUrl
+                    val isSelected = server.url == activeServer?.url
                     FilterChip(
                         selected = isSelected,
-                        onClick = {
-                            selectedServerUrl = server.url
-                            onSelectServer(server)
-                        },
+                        onClick = { onSelectServer(server) },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("player_server_chip_$index"),
@@ -206,9 +213,7 @@ fun PlayerScreen(
                 is UiState.Error -> {
                     LarozaErrorState(
                         message = playerState.message,
-                        onRetry = {
-                            servers.firstOrNull { it.url == selectedServerUrl }?.let(onSelectServer)
-                        },
+                        onRetry = onRetry,
                         onAutoDiscover = onAutoDiscover
                     )
                 }
@@ -219,6 +224,7 @@ fun PlayerScreen(
                             NativeExoPlayerView(
                                 streamUrl = stream.streamUrl,
                                 referer = stream.referer,
+                                onError = onPlaybackError,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -227,6 +233,7 @@ fun PlayerScreen(
                             LockedEmbedPlayerView(
                                 embedUrl = stream.embedUrl,
                                 referer = stream.referer,
+                                onError = onPlaybackError,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -242,9 +249,12 @@ fun PlayerScreen(
 private fun NativeExoPlayerView(
     streamUrl: String,
     referer: String,
+    onError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnError by rememberUpdatedState(onError)
     val exoPlayer = remember(streamUrl, referer) {
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(LarozaDomainResolver.USER_AGENT)
@@ -261,8 +271,25 @@ private fun NativeExoPlayerView(
             }
     }
 
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, lifecycleOwner) {
+        val errorListener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                currentOnError("Playback failed (${error.errorCodeName}). Try another server.")
+            }
+        }
+        // Pause when the app goes to the background; resume on return.
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> exoPlayer.pause()
+                Lifecycle.Event.ON_START -> exoPlayer.play()
+                else -> Unit
+            }
+        }
+        exoPlayer.addListener(errorListener)
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            exoPlayer.removeListener(errorListener)
             exoPlayer.release()
         }
     }
@@ -293,15 +320,37 @@ private fun NativeExoPlayerView(
 private fun LockedEmbedPlayerView(
     embedUrl: String,
     referer: String,
+    onError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val embedHost = remember(embedUrl) {
         runCatching { URI(embedUrl).host.orEmpty().lowercase() }.getOrDefault("")
     }
+    val currentOnError by rememberUpdatedState(onError)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val webViewRef = remember { arrayOfNulls<WebView>(1) }
+
+    LaunchedEffect(embedHost) {
+        if (embedHost.isBlank()) currentOnError("Invalid embed URL from server.")
+    }
+    if (embedHost.isBlank()) return
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> webViewRef[0]?.onPause()
+                Lifecycle.Event.ON_START -> webViewRef[0]?.onResume()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
+                webViewRef[0] = this
                 setBackgroundColor(AndroidColor.BLACK)
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -314,6 +363,9 @@ private fun LockedEmbedPlayerView(
                     setSupportMultipleWindows(false)
                     javaScriptCanOpenWindowsAutomatically = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    // Embeds never need local file/content access (defaults to true below API 30).
+                    allowFileAccess = false
+                    allowContentAccess = false
                     userAgentString = LarozaDomainResolver.USER_AGENT
                 }
 
@@ -323,7 +375,6 @@ private fun LockedEmbedPlayerView(
                         view: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        val url = request?.url?.toString().orEmpty()
                         val host = request?.url?.host.orEmpty().lowercase()
                         // Strictly block navigation away from the embed host or Laroza
                         val isAllowed = host == embedHost || host.contains("laroza")
@@ -344,17 +395,41 @@ private fun LockedEmbedPlayerView(
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            currentOnError("Embed failed to load: ${error?.description ?: "network error"}")
+                        }
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            currentOnError("Embed server returned HTTP ${errorResponse?.statusCode}.")
+                        }
+                    }
                 }
 
+                // Track the URL we requested; embed hosts redirect, so webView.url != embedUrl later.
+                tag = embedUrl
                 loadUrl(embedUrl, mapOf("Referer" to referer))
             }
         },
         update = { webView ->
-            if (webView.url != embedUrl) {
+            if (webView.tag != embedUrl) {
+                webView.tag = embedUrl
                 webView.loadUrl(embedUrl, mapOf("Referer" to referer))
             }
         },
         onRelease = { webView ->
+            webViewRef[0] = null
             webView.stopLoading()
             webView.destroy()
         },

@@ -14,6 +14,8 @@ import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -28,6 +30,9 @@ class LarozaScraper(
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+
+    /** HTTP 404/410 on a specific path: the page is gone, not the domain. Never triggers rediscovery. */
+    class PageNotFoundException(message: String) : IOException(message)
 
     companion object {
         private val VIDEO_STREAM_REGEX = Pattern.compile(
@@ -58,8 +63,11 @@ class LarozaScraper(
         }
 
         val docResult = fetchDocumentWithAutoHeal(activeDomain, verifyLaroza = true)
-        docResult.map { (resolvedDomain, doc) ->
+        docResult.mapCatching { (resolvedDomain, doc) ->
             val allItems = extractMediaCards(doc, resolvedDomain)
+            if (allItems.isEmpty()) {
+                throw IllegalStateException("No titles found on $resolvedDomain. The site layout may have changed.")
+            }
             val liveCategories = extractCategories(doc, resolvedDomain)
 
             val seriesItems = allItems.filter { it.isSeries }
@@ -109,8 +117,14 @@ class LarozaScraper(
 
         // Fallback WordPress-style search endpoint if mirror uses /?s=
         val fallbackUrl = "$baseDomain/?s=$encoded"
-        fetchDocumentWithAutoHeal(fallbackUrl, verifyLaroza = false).map { (domain, doc) ->
+        val fallback = fetchDocumentWithAutoHeal(fallbackUrl, verifyLaroza = false).map { (domain, doc) ->
             extractMediaCards(doc, domain)
+        }
+        when {
+            fallback.isSuccess -> fallback
+            // Primary endpoint worked but had no matches: that's a genuine "no results".
+            primaryResult.isSuccess -> Result.success(emptyList())
+            else -> primaryResult.map { emptyList() }
         }
     }
 
@@ -160,6 +174,10 @@ class LarozaScraper(
                 )
             }
 
+            if (!isSafeRemoteUrl(server.url)) {
+                return@withContext Result.failure(IllegalArgumentException("Blocked unsafe server URL: ${server.url}"))
+            }
+
             try {
                 val request = Request.Builder()
                     .url(server.url)
@@ -168,6 +186,16 @@ class LarozaScraper(
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        // Don't scrape an error page for streams; let the embed WebView try the server directly.
+                        return@withContext Result.success(
+                            PlayableStream.LockedEmbed(
+                                embedUrl = server.url,
+                                referer = server.referer,
+                                serverName = server.name
+                            )
+                        )
+                    }
                     val finalUrl = response.request.url.toString()
                     val html = response.body?.string().orEmpty()
 
@@ -206,8 +234,9 @@ class LarozaScraper(
                         )
                     )
                 }
-            } catch (e: Exception) {
-                // Fallback directly to locked embed if direct fetch failed
+            } catch (e: IOException) {
+                // Network-level failure resolving the wrapper page; the embed WebView may still load it
+                // (e.g. JS challenge pages). WebView errors are surfaced by the player screen.
                 Result.success(
                     PlayableStream.LockedEmbed(
                         embedUrl = server.url,
@@ -215,6 +244,8 @@ class LarozaScraper(
                         serverName = server.name
                     )
                 )
+            } catch (e: IllegalArgumentException) {
+                Result.failure(IllegalArgumentException("Invalid server URL: ${server.url}", e))
             }
         }
 
@@ -232,6 +263,8 @@ class LarozaScraper(
         verifyLaroza: Boolean
     ): Result<Pair<String, Document>> {
         val firstAttempt = executeGet(url)
+        val firstError = firstAttempt.exceptionOrNull()
+        if (firstError is PageNotFoundException) return Result.failure(firstError)
         if (firstAttempt.isSuccess) {
             val (finalUrl, html) = firstAttempt.getOrThrow()
             val valid = !verifyLaroza || domainResolver.isVerifiedLarozaHtml(html)
@@ -243,12 +276,20 @@ class LarozaScraper(
         }
 
         // Current domain appears dead or changed! Auto-discover new domain and retry once.
-        val rediscovered = domainResolver.resolveActiveDomain(forceRediscovery = true)
-            .getOrElse { return Result.failure(it) }
+        val rediscovered = domainResolver.resolveActiveDomain(
+            forceRediscovery = true,
+            staleDomain = extractBaseUrl(url)
+        ).getOrElse { e ->
+            firstError?.let { e.addSuppressed(it) }
+            return Result.failure(e)
+        }
         val healedUrl = rebaseUrlToDomain(url, rediscovered)
 
         val secondAttempt = executeGet(healedUrl)
         return secondAttempt.mapCatching { (finalUrl, html) ->
+            if (verifyLaroza && !domainResolver.isVerifiedLarozaHtml(html)) {
+                throw IllegalStateException("Mirror $finalUrl returned non-Laroza content")
+            }
             val base = extractBaseUrl(finalUrl)
             domainResolver.harvestMirrorCandidatesFromHtml(html, base)
             base to Jsoup.parse(html, finalUrl)
@@ -265,6 +306,9 @@ class LarozaScraper(
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
+                if (response.code == 404 || response.code == 410) {
+                    return Result.failure(PageNotFoundException("HTTP ${response.code} from $url"))
+                }
                 if (!response.isSuccessful) {
                     return Result.failure(IllegalStateException("HTTP ${response.code} from $url"))
                 }
@@ -341,7 +385,7 @@ class LarozaScraper(
 
             items.add(
                 MediaItem(
-                    id = absUrl.hashCode().toString(),
+                    id = absUrl,
                     title = title,
                     posterUrl = poster,
                     pageUrl = absUrl,
@@ -368,7 +412,7 @@ class LarozaScraper(
                 if (seenPaths.add(full)) {
                     extracted.add(
                         CategoryTab(
-                            id = full.hashCode().toString(),
+                            id = full,
                             label = label,
                             pathOrUrl = full
                         )
@@ -588,6 +632,7 @@ class LarozaScraper(
         return try {
             val uri = URI(url)
             val base = URI(newBaseDomain)
+            if (base.host == null) return newBaseDomain
             val path = uri.rawPath.orEmpty().ifBlank { "/" }
             val query = uri.rawQuery?.let { "?$it" }.orEmpty()
             "${base.scheme}://${base.host}$path$query"
@@ -599,9 +644,22 @@ class LarozaScraper(
     private fun extractBaseUrl(fullUrl: String): String {
         return try {
             val uri = URI(fullUrl)
-            "${uri.scheme}://${uri.host}"
+            if (uri.host == null) fullUrl else "${uri.scheme}://${uri.host}"
         } catch (_: Exception) {
             fullUrl
         }
+    }
+
+    /** Rejects non-http(s) schemes and loopback/LAN/link-local targets taken from scraped pages. */
+    private fun isSafeRemoteUrl(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        val host = uri.host?.lowercase()?.trim('[', ']') ?: return false
+        if (host == "localhost" || host.endsWith(".local")) return false
+        val isIpLiteral = host.all { it.isDigit() || it == '.' } || host.contains(':')
+        if (!isIpLiteral) return true
+        val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+        return !(addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isAnyLocalAddress)
     }
 }

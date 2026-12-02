@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -120,6 +121,7 @@ fun LarozaApp(
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val activeServers by viewModel.activeServers.collectAsStateWithLifecycle()
     val activePlayerTitle by viewModel.activePlayerTitle.collectAsStateWithLifecycle()
+    val activeServer by viewModel.activeServer.collectAsStateWithLifecycle()
 
     val showTopLevelNav = currentRoute in setOf(Routes.HOME, Routes.SEARCH, Routes.LIBRARY, Routes.SYNC)
 
@@ -273,16 +275,20 @@ fun LarozaApp(
                             viewModel.loadDetail(pageUrl)
                         }
 
-                        val detailSuccess = detailState as? UiState.Success
-                        val currentDetailUrl = detailSuccess?.data?.pageUrl ?: pageUrl
-                        val isBookmarked = savedItems.any { saved ->
-                            val savedPath = Uri.parse(saved.pageUrl).let { "${it.path}?${it.query}" }
-                            val curPath = Uri.parse(currentDetailUrl).let { "${it.path}?${it.query}" }
-                            savedPath == curPath
+                        // detailState is shared across back-stack entries; never show another title's data here.
+                        val stateForThisPage = when (val st = detailState) {
+                            is UiState.Success ->
+                                if (viewModel.isSamePage(st.data.pageUrl, pageUrl)) st else UiState.Loading
+                            else -> st
+                        }
+                        val currentDetailUrl = (stateForThisPage as? UiState.Success)?.data?.pageUrl ?: pageUrl
+                        val isBookmarked = remember(savedItems, currentDetailUrl) {
+                            val key = viewModel.bookmarkKey(currentDetailUrl)
+                            savedItems.any { viewModel.bookmarkKey(it.pageUrl) == key }
                         }
 
                         DetailScreen(
-                            detailState = detailState,
+                            detailState = stateForThisPage,
                             isBookmarked = isBookmarked,
                             onBack = { navController.popBackStack() },
                             onToggleBookmark = viewModel::toggleBookmark,
@@ -299,7 +305,7 @@ fun LarozaApp(
                             onOpenEpisode = { ep ->
                                 navController.navigate(Routes.detail(ep.pageUrl))
                             },
-                            onRetry = { viewModel.loadDetail(pageUrl) },
+                            onRetry = { viewModel.loadDetail(pageUrl, force = true) },
                             onAutoDiscover = viewModel::forceAutoLinkDomain
                         )
                     }
@@ -309,7 +315,10 @@ fun LarozaApp(
                             title = activePlayerTitle,
                             playerState = playerState,
                             servers = activeServers,
+                            activeServer = activeServer,
                             onSelectServer = viewModel::selectPlaybackServer,
+                            onRetry = viewModel::retryPlayback,
+                            onPlaybackError = viewModel::reportPlaybackError,
                             onBack = { navController.popBackStack() },
                             onAutoDiscover = viewModel::forceAutoLinkDomain
                         )

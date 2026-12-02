@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.LarozaRepository
@@ -13,6 +14,10 @@ import com.example.model.PlayableStream
 import com.example.model.SavedMediaItem
 import com.example.model.WatchHistoryItem
 import com.example.model.WatchServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -64,12 +69,40 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
     private val _activePlayerTitle = MutableStateFlow("")
     val activePlayerTitle: StateFlow<String> = _activePlayerTitle.asStateFlow()
 
+    private val _activeServer = MutableStateFlow<WatchServer?>(null)
+    val activeServer: StateFlow<WatchServer?> = _activeServer.asStateFlow()
+
+    // One job per loader: a newer request cancels the older one so stale results never win.
+    private var homeJob: Job? = null
+    private var categoryJob: Job? = null
+    private var searchJob: Job? = null
+    private var detailJob: Job? = null
+    private var playerJob: Job? = null
+    private var autoLinkJob: Job? = null
+    private var lastDetailUrl: String? = null
+
+    /** Launch for storage writes: report failures instead of crashing viewModelScope. */
+    private fun launchSafely(label: String, block: suspend () -> Unit) = viewModelScope.launch {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "$label failed", e)
+        }
+    }
+
+    private companion object {
+        const val TAG = "LarozaViewModel"
+    }
+
     init {
         bootstrapAndLoadHome()
     }
 
     fun bootstrapAndLoadHome() {
-        viewModelScope.launch {
+        homeJob?.cancel()
+        homeJob = viewModelScope.launch {
             _homeState.value = UiState.Loading
             val resolved = repository.initializeAndDiscover()
             if (resolved.isFailure) {
@@ -79,37 +112,43 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 return@launch
             }
-            loadHomeFeed()
+            fetchHome()
         }
     }
 
     fun loadHomeFeed() {
-        viewModelScope.launch {
-            _homeState.value = UiState.Loading
-            val result = repository.getHomeFeed()
-            _homeState.value = result.fold(
-                onSuccess = { feed ->
-                    if (_selectedCategory.value == null && feed.categories.isNotEmpty()) {
-                        _selectedCategory.value = feed.categories.first()
-                    }
-                    UiState.Success(feed)
-                },
-                onFailure = { err ->
-                    UiState.Error(err.message ?: "Failed to load Laroza catalog.")
+        homeJob?.cancel()
+        homeJob = viewModelScope.launch { fetchHome() }
+    }
+
+    private suspend fun fetchHome() {
+        _homeState.value = UiState.Loading
+        val result = repository.getHomeFeed()
+        currentCoroutineContext().ensureActive()
+        _homeState.value = result.fold(
+            onSuccess = { feed ->
+                if (_selectedCategory.value == null && feed.categories.isNotEmpty()) {
+                    _selectedCategory.value = feed.categories.first()
                 }
-            )
-        }
+                UiState.Success(feed)
+            },
+            onFailure = { err ->
+                UiState.Error(err.message ?: "Failed to load Laroza catalog.")
+            }
+        )
     }
 
     fun selectCategory(tab: CategoryTab) {
         _selectedCategory.value = tab
+        categoryJob?.cancel()
         if (tab.id == "all" || tab.pathOrUrl == "/") {
             _categoryItemsState.value = UiState.Success(emptyList())
             return
         }
-        viewModelScope.launch {
+        categoryJob = viewModelScope.launch {
             _categoryItemsState.value = UiState.Loading
             val res = repository.getCategoryItems(tab.pathOrUrl, page = 1)
+            ensureActive()
             _categoryItemsState.value = res.fold(
                 onSuccess = { UiState.Success(it) },
                 onFailure = { UiState.Error(it.message ?: "Failed to load category.") }
@@ -124,13 +163,15 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
     fun runSearch(query: String = _searchQuery.value) {
         val q = query.trim()
         _searchQuery.value = q
+        searchJob?.cancel()
         if (q.isBlank()) {
             _searchState.value = UiState.Success(emptyList())
             return
         }
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
             _searchState.value = UiState.Loading
             val res = repository.search(q)
+            ensureActive()
             _searchState.value = res.fold(
                 onSuccess = { UiState.Success(it) },
                 onFailure = { UiState.Error(it.message ?: "Search failed.") }
@@ -138,10 +179,16 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun loadDetail(pageUrl: String) {
-        viewModelScope.launch {
+    fun loadDetail(pageUrl: String, force: Boolean = false) {
+        // Returning from the player (or recomposing) shouldn't refetch the title already shown.
+        val current = _detailState.value
+        lastDetailUrl = pageUrl
+        if (!force && current is UiState.Success && isSamePage(current.data.pageUrl, pageUrl)) return
+        detailJob?.cancel()
+        detailJob = viewModelScope.launch {
             _detailState.value = UiState.Loading
             val res = repository.getDetail(pageUrl)
+            ensureActive()
             _detailState.value = res.fold(
                 onSuccess = { UiState.Success(it) },
                 onFailure = { UiState.Error(it.message ?: "Could not load title details.") }
@@ -158,7 +205,7 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         _activePlayerTitle.value = title
         _activeServers.value = servers
-        viewModelScope.launch {
+        launchSafely("recordHistory") {
             repository.recordHistory(
                 WatchHistoryItem(
                     pageUrl = pageUrl,
@@ -173,9 +220,12 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPlaybackServer(server: WatchServer) {
-        viewModelScope.launch {
+        _activeServer.value = server
+        playerJob?.cancel()
+        playerJob = viewModelScope.launch {
             _playerState.value = UiState.Loading
             val res = repository.resolveStream(server)
+            ensureActive()
             _playerState.value = res.fold(
                 onSuccess = { UiState.Success(it) },
                 onFailure = { UiState.Error(it.message ?: "Could not load stream from ${server.name}") }
@@ -183,8 +233,21 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /** Called by the player UI when ExoPlayer or the embed WebView reports a fatal error. */
+    fun reportPlaybackError(message: String) {
+        _playerState.value = UiState.Error(message)
+    }
+
+    fun retryPlayback() {
+        _activeServer.value?.let(::selectPlaybackServer)
+    }
+
+    fun bookmarkKey(url: String): String = repository.bookmarkKey(url)
+
+    fun isSamePage(a: String, b: String): Boolean = bookmarkKey(a) == bookmarkKey(b)
+
     fun toggleBookmark(detail: MediaDetail) {
-        viewModelScope.launch {
+        launchSafely("toggleBookmark") {
             repository.toggleBookmark(
                 SavedMediaItem(
                     pageUrl = detail.pageUrl,
@@ -199,16 +262,25 @@ class LarozaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearHistory() {
-        viewModelScope.launch {
+        launchSafely("clearHistory") {
             repository.clearHistory()
         }
     }
 
     fun forceAutoLinkDomain() {
-        viewModelScope.launch {
+        if (autoLinkJob?.isActive == true) return // ignore repeated taps while a scan runs
+        autoLinkJob = viewModelScope.launch {
             val res = repository.forceAutoLinkNewDomain()
             if (res.isSuccess) {
                 loadHomeFeed()
+                // Re-run whatever else was showing an error so it picks up the new domain.
+                (_detailState.value as? UiState.Error)?.let { lastDetailUrl?.let { loadDetail(it, force = true) } }
+                if (_playerState.value is UiState.Error) retryPlayback()
+            } else {
+                val msg = res.exceptionOrNull()?.message ?: "Auto-discovery failed."
+                if (_homeState.value !is UiState.Success) _homeState.value = UiState.Error(msg)
+                if (_detailState.value is UiState.Error) _detailState.value = UiState.Error(msg)
+                if (_playerState.value is UiState.Error) _playerState.value = UiState.Error(msg)
             }
         }
     }

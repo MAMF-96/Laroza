@@ -48,5 +48,8 @@ class LarozaRepository(context: Context) {
 
     suspend fun clearHistory() = preferences.clearHistory()
 
+    /** Path+query key used to match bookmarks across mirror domains. */
+    fun bookmarkKey(url: String): String = preferences.normalizePathKey(url)
+
     fun isAllowedLarozaHost(url: String): Boolean = domainResolver.isAllowedLarozaHost(url)
 }
